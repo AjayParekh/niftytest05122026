@@ -42,7 +42,7 @@ NIFTY_INDEX_KEY = "NSE_INDEX|Nifty 50"
 try:
     DB_URL = st.secrets["DB_URL"]
 except Exception:
-    DB_URL = "postgresql://postgres:[YOUR-PASSWORD]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
+    DB_URL = "postgresql://postgres.xfwqjnzrdlkfoyrjwypf:[YOUR-DATABASE-Q5L6d6zVfg1nZkj8]@aws-1-ap-south-1.pooler.supabase.com:5432/postgres"
 
 st.set_page_config(page_title="NQMDE", page_icon="🔬", layout="wide")
 
