@@ -38,11 +38,12 @@ NIFTY_INDEX_KEY = "NSE_INDEX|Nifty 50"
 
 # --- DATABASE CONNECTION ---
 # It will try to load from Streamlit Secrets first. 
-# If that fails (e.g. you haven't set it yet), it will fall back to this placeholder.
+# If that fails, it will fall back to this clean string.
 try:
     DB_URL = st.secrets["DB_URL"]
 except Exception:
-    DB_URL = "postgresql://postgres.xfwqjnzrdlkfoyrjwypf:[YOUR-DATABASE-Q5L6d6zVfg1nZkj8]@aws-1-ap-south-1.pooler.supabase.com:5432/postgres"
+    # CORRECTED STRING BELOW: Removed brackets, removed extra text, added sslmode=require
+    DB_URL = "postgresql://postgres.xfwqjnzrdlkfoyrjwypf:Q5L6d6zVfg1nZkj8@aws-1-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
 
 st.set_page_config(page_title="NQMDE", page_icon="🔬", layout="wide")
 
