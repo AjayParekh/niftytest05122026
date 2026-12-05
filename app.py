@@ -38,7 +38,7 @@ NIFTY_INDEX_KEY = "NSE_INDEX|Nifty 50"
 
 # --- DATABASE CONNECTION ---
 # We use ?sslmode=require because Supabase requires SSL connections.
-DB_URL = "postgresql://postgres:YOUR_PASSWORD_HERE@db.xfwqjnzrdlkfoyrjwypf.supabase.co:5432/postgres?sslmode=require"
+DB_URL = "postgresql://postgres:[YOUR-DATABASE-PASSWORD]@db.xfwqjnzrdlkfoyrjwypf.supabase.co:5432/postgres"
 # Try to get from Streamlit secrets first (safer), fallback to hardcoded if not found
 try:
     DB_URL = st.secrets["DB_URL"]
