@@ -5,10 +5,8 @@ Streamlit research app. No trading signals by design.
 
 import os
 import json
-import sqlite3
 import random
 from datetime import datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -17,6 +15,7 @@ import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
 import httpx
+import psycopg2
 from streamlit_autorefresh import st_autorefresh
 
 # ===========================================================================
@@ -30,7 +29,6 @@ UPSTOX_ACCESS_TOKEN = (
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", UPSTOX_ACCESS_TOKEN).replace("Bearer ", "").strip()
 
 IST = ZoneInfo("Asia/Kolkata")
-DB_PATH = Path("nqmde.db")
 COLLECT_INTERVAL_SEC = 5
 MARKET_OPEN = (9, 15)
 MARKET_CLOSE = (15, 30)
@@ -38,61 +36,70 @@ MARKET_CLOSE = (15, 30)
 UPSTOX_BASE = "https://api.upstox.com/v2"
 NIFTY_INDEX_KEY = "NSE_INDEX|Nifty 50"
 
+# --- DATABASE CONNECTION ---
+# We use ?sslmode=require because Supabase requires SSL connections.
+DB_URL = "postgresql://postgres:YOUR_PASSWORD_HERE@db.xfwqjnzrdlkfoyrjwypf.supabase.co:5432/postgres?sslmode=require"
+# Try to get from Streamlit secrets first (safer), fallback to hardcoded if not found
+try:
+    DB_URL = st.secrets["DB_URL"]
+except Exception:
+    pass # Will use the hardcoded string above
+
 st.set_page_config(page_title="NQMDE", page_icon="🔬", layout="wide")
 
 # ===========================================================================
-# DATABASE
+# DATABASE (PostgreSQL)
 # ===========================================================================
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL,
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL,
     source TEXT, payload_json TEXT
 );
 CREATE TABLE IF NOT EXISTS spot_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL UNIQUE,
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL UNIQUE,
     ltp REAL, open REAL, high REAL, low REAL, close REAL, source TEXT
 );
 CREATE TABLE IF NOT EXISTS futures_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL UNIQUE,
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL UNIQUE,
     ltp REAL, oi REAL, oi_change REAL, volume REAL, basis REAL, source TEXT
 );
 CREATE TABLE IF NOT EXISTS option_chain_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL,
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL,
     expiry TEXT, strike REAL, option_type TEXT,
     ltp REAL, oi REAL, oi_change REAL, volume REAL, iv REAL, source TEXT
 );
 CREATE TABLE IF NOT EXISTS msoie_results (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL,
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL,
     threshold REAL, gap_value REAL,
     ce_buildup_strikes INTEGER, pe_buildup_strikes INTEGER, details_json TEXT
 );
 CREATE TABLE IF NOT EXISTS research_runs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL,
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL,
     name TEXT, params_json TEXT, results_json TEXT
 );
 CREATE TABLE IF NOT EXISTS prediction_outcomes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL,
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL,
     model TEXT, prediction_json TEXT, actual_json TEXT
 );
 CREATE TABLE IF NOT EXISTS collection_errors (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ist TEXT NOT NULL, error TEXT
+    id SERIAL PRIMARY KEY, ts_ist TEXT NOT NULL, error TEXT
 );
 """
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
+    return psycopg2.connect(DB_URL)
 
 @st.cache_resource
 def init_db():
     conn = get_db()
-    conn.executescript(SCHEMA)
-    for tbl in ("spot_snapshots", "futures_snapshots", "option_chain_snapshots"):
-        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
-        if "source" not in cols:
-            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN source TEXT")
-    conn.commit()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(SCHEMA)
+        conn.commit()
+    except Exception as e:
+        st.error(f"Database initialization failed: {e}")
+    finally:
+        conn.close()
     return True
 
 init_db()
@@ -100,7 +107,13 @@ init_db()
 def db_write(sql, params=()):
     conn = get_db()
     try:
-        conn.execute(sql, params); conn.commit()
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        print(f"Write error: {e}")
+        raise e
     finally:
         conn.close()
 
@@ -108,6 +121,9 @@ def db_read_df(sql, params=()):
     conn = get_db()
     try:
         return pd.read_sql_query(sql, conn, params=params)
+    except Exception as e:
+        print(f"Read error: {e}")
+        return pd.DataFrame()
     finally:
         conn.close()
 
@@ -267,14 +283,15 @@ def mock_option_chain(spot_ltp, expiry="DEMO"):
 # COLLECTOR
 # ===========================================================================
 def _write_snapshot(ts, spot, fut, chain, source):
+    # PostgreSQL uses ON CONFLICT (ts_ist) DO NOTHING instead of INSERT OR IGNORE
     db_write(
-        "INSERT OR IGNORE INTO spot_snapshots (ts_ist,ltp,open,high,low,close,source) "
-        "VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO spot_snapshots (ts_ist,ltp,open,high,low,close,source) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (ts_ist) DO NOTHING",
         (ts, spot["ltp"], spot["open"], spot["high"], spot["low"], spot["close"], source),
     )
     db_write(
-        "INSERT OR IGNORE INTO futures_snapshots (ts_ist,ltp,oi,oi_change,volume,basis,source) "
-        "VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO futures_snapshots (ts_ist,ltp,oi,oi_change,volume,basis,source) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (ts_ist) DO NOTHING",
         (ts, fut["ltp"], fut["oi"], fut.get("oi_change", 0.0),
          fut["volume"], fut.get("basis", 0.0), source),
     )
@@ -282,11 +299,11 @@ def _write_snapshot(ts, spot, fut, chain, source):
         db_write(
             "INSERT INTO option_chain_snapshots "
             "(ts_ist,expiry,strike,option_type,ltp,oi,oi_change,volume,iv,source) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (ts, r["expiry"], r["strike"], r["option_type"],
              r["ltp"], r["oi"], r["oi_change"], r["volume"], r["iv"], source),
         )
-    db_write("INSERT INTO raw_snapshots (ts_ist,source,payload_json) VALUES (?,?,?)",
+    db_write("INSERT INTO raw_snapshots (ts_ist,source,payload_json) VALUES (%s,%s,%s)",
              (ts, source, json.dumps({"spot": spot, "fut": fut, "n_options": len(chain)})))
 
 def collect_one_snapshot():
@@ -325,7 +342,7 @@ def collect_one_snapshot():
     try:
         _write_snapshot(ts, spot, fut, chain, source)
         if err:
-            db_write("INSERT INTO collection_errors (ts_ist,error) VALUES (?,?)", (ts, err))
+            db_write("INSERT INTO collection_errors (ts_ist,error) VALUES (%s,%s)", (ts, err))
         compute_msoie(ts)
         return True, ts, source, err
     except Exception as e:
@@ -335,7 +352,7 @@ def collect_one_snapshot():
 # MSOIE
 # ===========================================================================
 def compute_msoie(ts, threshold_pct=0.40):
-    df = db_read_df("SELECT * FROM option_chain_snapshots WHERE ts_ist = ?", (ts,))
+    df = db_read_df("SELECT * FROM option_chain_snapshots WHERE ts_ist = %s", (ts,))
     if df.empty:
         return
     ce, pe = df[df.option_type == "CE"], df[df.option_type == "PE"]
@@ -353,7 +370,7 @@ def compute_msoie(ts, threshold_pct=0.40):
     }
     db_write(
         "INSERT INTO msoie_results (ts_ist,threshold,gap_value,ce_buildup_strikes,pe_buildup_strikes,details_json) "
-        "VALUES (?,?,?,?,?,?)",
+        "VALUES (%s,%s,%s,%s,%s,%s)",
         (ts, threshold_pct, gap, len(ce_hot), len(pe_hot), json.dumps(details)),
     )
 
@@ -456,7 +473,7 @@ def page_options():
     if latest.empty or pd.isna(latest.ts[0]):
         st.info("No option data yet."); return
     ts = latest.ts[0]
-    df = db_read_df("SELECT * FROM option_chain_snapshots WHERE ts_ist = ?", (ts,))
+    df = db_read_df("SELECT * FROM option_chain_snapshots WHERE ts_ist = %s", (ts,))
     st.caption(f"Snapshot: {ts}")
     ce = df[df.option_type == "CE"].sort_values("strike")
     pe = df[df.option_type == "PE"].sort_values("strike")
@@ -553,7 +570,7 @@ def page_research():
     st.caption("Correlation ≠ predictive. Out-of-sample validation is required.")
 
     if st.button("Save this research run"):
-        db_write("INSERT INTO research_runs (ts_ist,name,params_json,results_json) VALUES (?,?,?,?)",
+        db_write("INSERT INTO research_runs (ts_ist,name,params_json,results_json) VALUES (%s,%s,%s,%s)",
                  (datetime.now(IST).isoformat(), "corr_basis_fwd",
                   json.dumps({"horizon_min": horizon}), json.dumps({"corr": float(corr)})))
         st.success("Saved.")
@@ -636,7 +653,7 @@ def page_data_quality():
         st.plotly_chart(px.histogram(gaps, nbins=40, title="Spot snapshot interval (s)"),
                         use_container_width=True)
 
-    dup = db_read_df("SELECT ts_ist, COUNT(*) AS n FROM spot_snapshots GROUP BY ts_ist HAVING n > 1")
+    dup = db_read_df("SELECT ts_ist, COUNT(*) AS n FROM spot_snapshots GROUP BY ts_ist HAVING COUNT(*) > 1")
     st.write(f"**Duplicate spot timestamps:** {len(dup)}")
 
     st.subheader("Recent collection errors")
