@@ -37,13 +37,12 @@ UPSTOX_BASE = "https://api.upstox.com/v2"
 NIFTY_INDEX_KEY = "NSE_INDEX|Nifty 50"
 
 # --- DATABASE CONNECTION ---
-# We use ?sslmode=require because Supabase requires SSL connections.
-DB_URL = "postgresql://postgres:[YOUR-DATABASE-Q5L6d6zVfg1nZkj8]@db.xfwqjnzrdlkfoyrjwypf.supabase.co:5432/postgres"
-# Try to get from Streamlit secrets first (safer), fallback to hardcoded if not found
+# It will try to load from Streamlit Secrets first. 
+# If that fails (e.g. you haven't set it yet), it will fall back to this placeholder.
 try:
     DB_URL = st.secrets["DB_URL"]
 except Exception:
-    pass # Will use the hardcoded string above
+    DB_URL = "postgresql://postgres:[YOUR-PASSWORD]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
 
 st.set_page_config(page_title="NQMDE", page_icon="🔬", layout="wide")
 
@@ -91,18 +90,21 @@ def get_db():
 
 @st.cache_resource
 def init_db():
-    conn = get_db()
     try:
+        conn = get_db()
         with conn.cursor() as cur:
             cur.execute(SCHEMA)
         conn.commit()
-    except Exception as e:
-        st.error(f"Database initialization failed: {e}")
-    finally:
         conn.close()
-    return True
+        return True, None
+    except Exception as e:
+        return False, str(e)
 
-init_db()
+# Run database setup and handle errors gracefully
+db_ok, db_err = init_db()
+if not db_ok:
+    st.error(f"⚠️ **Database connection failed!** Please check your Streamlit Secrets.\n\nError details: `{db_err}`")
+    st.stop()  # Stop the app here so it doesn't crash later
 
 def db_write(sql, params=()):
     conn = get_db()
@@ -283,7 +285,6 @@ def mock_option_chain(spot_ltp, expiry="DEMO"):
 # COLLECTOR
 # ===========================================================================
 def _write_snapshot(ts, spot, fut, chain, source):
-    # PostgreSQL uses ON CONFLICT (ts_ist) DO NOTHING instead of INSERT OR IGNORE
     db_write(
         "INSERT INTO spot_snapshots (ts_ist,ltp,open,high,low,close,source) "
         "VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (ts_ist) DO NOTHING",
