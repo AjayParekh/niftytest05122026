@@ -197,7 +197,9 @@ def fetch_futures_live():
         return None
     smartlist = body.get("data", {}).get("smartlist", [])
     for item in smartlist:
-        if "NIFTY" in item.get("instrument_key", ""):
+        # Check the trading_symbol (e.g., "NIFTY26DECFUT") instead of instrument_key
+        symbol = str(item.get("trading_symbol", "")).upper()
+        if "NIFTY" in symbol and "BANK" not in symbol:
             return {
                 "ltp": float(item.get("price", {}).get("last_price", 0)),
                 "oi": float(item.get("metric", {}).get("current", 0)),
@@ -205,7 +207,7 @@ def fetch_futures_live():
                 "volume": float(item.get("volume", 0))
             }
     return None
-
+    
 def fetch_option_chain_live(expiry_date):
     body = _get(f"{UPSTOX_BASE}/option/chain",
                 {"instrument_key": NIFTY_INDEX_KEY, "expiry_date": expiry_date},
