@@ -1,15 +1,10 @@
 """
 NQMDE — Nifty Quantitative Market Discovery Engine
 Streamlit research app. No trading signals by design.
-
-LIVE mode: uses Upstox v2 API with the token below.
-Falls back to demo snapshot if any call fails (network / token / rate limit).
-Source of every snapshot is recorded in DB so you can audit it.
 """
 
 import os
 import json
-import gzip
 import sqlite3
 import random
 from datetime import datetime, timedelta
@@ -27,13 +22,11 @@ from streamlit_autorefresh import st_autorefresh
 # ===========================================================================
 # CONFIG
 # ===========================================================================
-# ---- TOKEN (single place to change) ----------------------------------------
 UPSTOX_ACCESS_TOKEN = (
     "eyJ0eXAiOiJKV1QiLCJrZXlfaWQiOiJza192MS4wIiwiYWxnIjoiSFMyNTYifQ."
     "eyJzdWIiOiIxMDM2NjciLCJqdGkiOiI2OWQyMzJlMWNjZDUyZDRjZDQzMzc5NjYiLCJpc011bHRpQ2xpZW50IjpmYWxzZSwiaXNQbHVzUGxhbiI6ZmFsc2UsImlzRXh0ZW5kZWQiOnRydWUsImlhdCI6MTc3NTM4MzI2NSwiaXNzIjoidWRhcGktZ2F0ZXdheS1zZXJ2aWNlIiwiZXhwIjoxODA2OTYyNDAwfQ."
     "VFRZ5NP87NM1Vyn4-bCB2FAvanu4wsueNHo_POQtPv8"
 )
-# Accept env var override so you can rotate without editing code
 UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", UPSTOX_ACCESS_TOKEN).replace("Bearer ", "").strip()
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -43,7 +36,6 @@ MARKET_OPEN = (9, 15)
 MARKET_CLOSE = (15, 30)
 
 UPSTOX_BASE = "https://api.upstox.com/v2"
-INSTRUMENT_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 NIFTY_INDEX_KEY = "NSE_INDEX|Nifty 50"
 
 st.set_page_config(page_title="NQMDE", page_icon="🔬", layout="wide")
@@ -96,7 +88,6 @@ def get_db():
 def init_db():
     conn = get_db()
     conn.executescript(SCHEMA)
-    # migrate: add source columns if DB existed before this change
     for tbl in ("spot_snapshots", "futures_snapshots", "option_chain_snapshots"):
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
         if "source" not in cols:
@@ -132,7 +123,7 @@ def is_market_open(now=None):
     return o <= now <= c
 
 # ===========================================================================
-# UPSTOX API
+# UPSTOX API (Lightweight endpoints)
 # ===========================================================================
 def _headers():
     return {"Accept": "application/json",
@@ -146,73 +137,27 @@ def _get(url, params=None, timeout=15):
         raise RuntimeError(f"Upstox error: {body}")
     return body
 
-# ---- INSTRUMENT MASTER + DISCOVERY ----------------------------------------
-@st.cache_data(ttl=3600, show_spinner="Loading NSE instrument master...")
-def load_instrument_master():
+@st.cache_data(ttl=1800, show_spinner="Fetching nearest expiry...")
+def get_nearest_expiry():
     try:
-        r = httpx.get(INSTRUMENT_URL, timeout=90, follow_redirects=True)
-        r.raise_for_status()
-        raw = gzip.decompress(r.content) if INSTRUMENT_URL.endswith(".gz") else r.content
-        return json.loads(raw)
-    except Exception:
-        return []
-
-def _parse_expiry(s):
-    if not s:
-        return None
-    try:
-        return datetime.fromisoformat(str(s).split("T")[0]).date()
-    except Exception:
-        return None
-
-@st.cache_data(ttl=3600, show_spinner="Discovering Nifty futures & expiry...")
-def discover_nifty_instruments():
-    """Return dict with futures_key, futures_expiry, options_expiry, or None on failure."""
-    instruments = load_instrument_master()
-    if not instruments:
-        return None
-    today = datetime.now(IST).date()
-    nifty = []
-    for i in instruments:
-        seg = str(i.get("segment", ""))
-        if not seg.startswith("NSE_FO"):
-            continue
-        name = str(i.get("name", "")).upper()
-        asset = str(i.get("asset_symbol", "")).upper()
-        under = str(i.get("underlying_symbol", "")).upper()
-        is_nifty = (
-            name.startswith("NIFTY ") or name == "NIFTY"
-            or asset == "NIFTY" or under == "NIFTY"
+        r = httpx.get(
+            f"{UPSTOX_BASE}/option/contract",
+            params={'instrument_key': NIFTY_INDEX_KEY},
+            headers=_headers(),
+            timeout=10
         )
-        if not is_nifty:
-            continue
-        exp = _parse_expiry(i.get("expiry"))
-        if not exp or exp < today:
-            continue
-        nifty.append({**i, "_exp": exp})
+        d = r.json()
+        expiries = sorted({c.get('expiry') for c in (d.get('data') or []) if c.get('expiry')})
+        today_str = datetime.now(IST).strftime('%Y-%m-%d')
+        upcoming = [e for e in expiries if e >= today_str]
+        if upcoming:
+            return upcoming[0]
+    except Exception as e:
+        print("Expiry fetch error:", e)
+    return None
 
-    futs = [x for x in nifty if x.get("instrument_type") == "FUT"]
-    opts = [x for x in nifty if x.get("instrument_type") in ("CE", "PE")]
-    if not futs or not opts:
-        return None
-
-    fut_expiries = sorted({x["_exp"] for x in futs})
-    opt_expiries = sorted({x["_exp"] for x in opts})
-    fut = next(x for x in futs if x["_exp"] == fut_expiries[0])
-
-    return {
-        "futures_key": fut.get("instrument_key"),
-        "futures_symbol": fut.get("trading_symbol"),
-        "futures_expiry": fut_expiries[0].isoformat(),
-        "options_expiry": opt_expiries[0].isoformat(),
-        "all_futures_expiries": [e.isoformat() for e in fut_expiries[:6]],
-        "all_options_expiries": [e.isoformat() for e in opt_expiries[:6]],
-    }
-
-# ---- LIVE FETCHERS --------------------------------------------------------
 def fetch_spot_live():
-    body = _get(f"{UPSTOX_BASE}/market-quote/quotes",
-                {"instrument_key": NIFTY_INDEX_KEY})
+    body = _get(f"{UPSTOX_BASE}/market-quote/quotes", {"instrument_key": NIFTY_INDEX_KEY})
     key = next(iter(body["data"]))
     q = body["data"][key]
     ohlc = q.get("ohlc", {}) or {}
@@ -224,26 +169,31 @@ def fetch_spot_live():
         "close": float(ohlc.get("close") or 0),
     }
 
-def fetch_futures_live(instrument_key):
-    body = _get(f"{UPSTOX_BASE}/market-quote/quotes",
-                {"instrument_key": instrument_key})
-    key = next(iter(body["data"]))
-    q = body["data"][key]
-    return {
-        "ltp": float(q.get("last_price") or 0),
-        "oi": float(q.get("oi") or 0),
-        "oi_change": 0.0,             # computed later from prev snapshot
-        "volume": float(q.get("volume") or 0),
-    }
+def fetch_futures_live():
+    url = f"{UPSTOX_BASE}/market/smartlist/futures"
+    params = {'asset_type': 'INDEX', 'category': 'TOP_TRADED', 'page_number': 1, 'page_size': 20}
+    r = httpx.get(url, headers=_headers(), params=params, timeout=10)
+    body = r.json()
+    if body.get("status") != "success":
+        return None
+    smartlist = body.get("data", {}).get("smartlist", [])
+    for item in smartlist:
+        if "NIFTY" in item.get("instrument_key", ""):
+            return {
+                "ltp": float(item.get("price", {}).get("last_price", 0)),
+                "oi": float(item.get("metric", {}).get("current", 0)),
+                "oi_change": float(item.get("metric", {}).get("change_abs", 0)),
+                "volume": float(item.get("volume", 0))
+            }
+    return None
 
 def fetch_option_chain_live(expiry_date):
     body = _get(f"{UPSTOX_BASE}/option/chain",
                 {"instrument_key": NIFTY_INDEX_KEY, "expiry_date": expiry_date},
                 timeout=20)
     rows = []
-    for item in body["data"]:
+    for item in body.get("data", []):
         strike = item.get("strike_price")
-        expiry = item.get("expiry") or expiry_date
         for side, key in (("CE", "call_options"), ("PE", "put_options")):
             blk = item.get(key) or {}
             md = blk.get("market_data") or {}
@@ -251,7 +201,7 @@ def fetch_option_chain_live(expiry_date):
             oi = float(md.get("oi") or 0)
             prev_oi = float(md.get("prev_oi") or 0)
             rows.append({
-                "expiry": expiry, "strike": float(strike),
+                "expiry": expiry_date, "strike": float(strike),
                 "option_type": side,
                 "ltp": float(md.get("ltp") or 0),
                 "oi": oi,
@@ -260,6 +210,21 @@ def fetch_option_chain_live(expiry_date):
                 "iv": float(gk.get("iv") or 0),
             })
     return rows
+
+def fetch_change_oi_live(expiry, date):
+    url = f"{UPSTOX_BASE}/market/change-oi"
+    params = {'instrument_key': NIFTY_INDEX_KEY, 'expiry': expiry, 'date': date, 'interval': 2}
+    r = httpx.get(url, headers=_headers(), params=params, timeout=10)
+    body = r.json()
+    if body.get("status") != "success":
+        return {}, {}
+    items = body.get("data", {}).get("call_put_oi_data_list", [])
+    ce_map, pe_map = {}, {}
+    for it in items:
+        s = float(it["strike_price"])
+        ce_map[s] = float(it.get("call_change_oi", it.get("call_oi", 0)) or 0)
+        pe_map[s] = float(it.get("put_change_oi", it.get("put_oi", 0)) or 0)
+    return ce_map, pe_map
 
 # ===========================================================================
 # DEMO GENERATORS (fallback)
@@ -299,7 +264,7 @@ def mock_option_chain(spot_ltp, expiry="DEMO"):
     return rows
 
 # ===========================================================================
-# COLLECTOR (live-first, per-snapshot fallback)
+# COLLECTOR
 # ===========================================================================
 def _write_snapshot(ts, spot, fut, chain, source):
     db_write(
@@ -325,19 +290,31 @@ def _write_snapshot(ts, spot, fut, chain, source):
              (ts, source, json.dumps({"spot": spot, "fut": fut, "n_options": len(chain)})))
 
 def collect_one_snapshot():
-    """Try live first. Fall back to demo for this snapshot if live fails. Returns (ok, info, source, err)."""
     ts = datetime.now(IST).isoformat()
     source, err = "live", None
     try:
-        disc = discover_nifty_instruments()
-        if not disc:
-            raise RuntimeError("Instrument discovery failed — cannot find Nifty futures/expiry")
         spot = fetch_spot_live()
-        fut = fetch_futures_live(disc["futures_key"])
+        fut = fetch_futures_live()
+        if not fut:
+            raise RuntimeError("Could not find Nifty futures in smartlist")
         fut["basis"] = round(fut["ltp"] - spot["ltp"], 2)
-        chain = fetch_option_chain_live(disc["options_expiry"])
+        
+        expiry = get_nearest_expiry()
+        if not expiry:
+            raise RuntimeError("Could not find nearest expiry")
+            
+        chain = fetch_option_chain_live(expiry)
         if not chain:
             raise RuntimeError("Option chain empty")
+            
+        ce_map, pe_map = fetch_change_oi_live(expiry, datetime.now(IST).strftime('%Y-%m-%d'))
+        for r in chain:
+            s = r["strike"]
+            if r["option_type"] == "CE":
+                r["oi_change"] = ce_map.get(s, r["oi_change"])
+            else:
+                r["oi_change"] = pe_map.get(s, r["oi_change"])
+                
     except Exception as e:
         err = str(e)
         source = "demo"
@@ -398,7 +375,8 @@ def page_header(title, subtitle):
 def page_live_market():
     page_header("📈 Live Nifty Market",
                 "Live spot + futures. Raw snapshots only. No signals.")
-    disc = discover_nifty_instruments()
+    
+    exp = get_nearest_expiry()
 
     c1, c2 = st.columns(2)
     with c1:
@@ -406,11 +384,10 @@ def page_live_market():
         st.write(f"**Token set:** {'✅' if UPSTOX_ACCESS_TOKEN else '❌'}")
         st.write(f"**Market open:** {'Yes' if is_market_open() else 'No'}")
         st.write(f"**Now (IST):** {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')}")
-        if disc:
-            st.success(f"Instruments discovered — Futures: `{disc['futures_symbol']}` "
-                       f"(exp {disc['futures_expiry']}) | Options exp: `{disc['options_expiry']}`")
+        if exp:
+            st.success(f"Expiry discovered — `{exp}`")
         else:
-            st.error("Instrument discovery failed — snapshots will use demo fallback.")
+            st.error("Expiry discovery failed — snapshots will use demo fallback.")
     with c2:
         st.subheader("Collection")
         auto = st.toggle("Auto-collect every 5s", value=False)
@@ -691,15 +668,13 @@ def main():
     st.sidebar.title("NQMDE")
     st.sidebar.caption("Nifty Quantitative Market Discovery Engine")
     st.sidebar.markdown(f"**Token:** {'set ✅' if UPSTOX_ACCESS_TOKEN else 'missing ❌'}")
-    disc = discover_nifty_instruments()
-    if disc:
-        st.sidebar.success(f"Futures: `{disc['futures_symbol']}`")
-        st.sidebar.caption(f"Fut exp {disc['futures_expiry']} · Opt exp {disc['options_expiry']}")
-        with st.sidebar.expander("All discovered expiries"):
-            st.write("Futures:", disc["all_futures_expiries"])
-            st.write("Options:", disc["all_options_expiries"])
+    
+    exp = get_nearest_expiry()
+    if exp:
+        st.sidebar.success(f"Nearest Expiry: `{exp}`")
     else:
-        st.sidebar.error("Instrument discovery failed — check token / network.")
+        st.sidebar.error("Expiry discovery failed — check token / network.")
+        
     st.sidebar.markdown("---")
     choice = st.sidebar.radio("Navigate", list(PAGES.keys()))
     st.sidebar.markdown("---")
