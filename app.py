@@ -125,6 +125,31 @@ def db_read_df(sql, params=()):
     finally:
         conn.close()
 
+def clear_all_data():
+    """Truncates all tables and resets IDs to 1."""
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                TRUNCATE TABLE 
+                    raw_snapshots, 
+                    spot_snapshots, 
+                    futures_snapshots, 
+                    option_chain_snapshots, 
+                    msoie_results, 
+                    research_runs, 
+                    prediction_outcomes, 
+                    collection_errors 
+                RESTART IDENTITY CASCADE;
+            """)
+        conn.commit()
+        return True, None
+    except Exception as e:
+        conn.rollback()
+        return False, str(e)
+    finally:
+        conn.close()
+
 # ===========================================================================
 # MARKET HOURS
 # ===========================================================================
@@ -298,7 +323,6 @@ def collect_one_snapshot():
                 r["oi_change"] = pe_map.get(s, r["oi_change"])
                 
     except Exception as e:
-        # DO NOT WRITE ANY FAKE DATA. Log the error and return False.
         err_msg = str(e)
         db_write("INSERT INTO collection_errors (ts_ist,error) VALUES (%s,%s)", (ts, err_msg))
         return False, ts, "live", err_msg
@@ -620,6 +644,23 @@ def page_data_quality():
     st.subheader("Recent collection errors")
     errs = db_read_df("SELECT ts_ist,error FROM collection_errors ORDER BY id DESC LIMIT 50")
     st.dataframe(errs, use_container_width=True)
+
+    # =======================================================================
+    # NEW: DANGER ZONE
+    # =======================================================================
+    st.markdown("---")
+    st.subheader("🚨 Danger Zone: Database Maintenance")
+    st.write("If you have accumulated demo data from previous runs and want to start fresh with pure live data, you can wipe the database below.")
+    
+    confirm = st.checkbox("I understand this will permanently delete ALL stored market data.")
+    if st.button("🗑️ Clear All Data", type="primary", disabled=not confirm):
+        with st.spinner("Clearing database..."):
+            ok, err = clear_all_data()
+        if ok:
+            st.success("✅ All data has been successfully deleted and IDs reset.")
+            st.rerun() # Refresh the page immediately
+        else:
+            st.error(f"Failed to clear data: {err}")
 
 # ===========================================================================
 # SIDEBAR & MAIN
