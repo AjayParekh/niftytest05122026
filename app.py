@@ -5,7 +5,6 @@ Streamlit research app. No trading signals by design.
 
 import os
 import json
-import random
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -37,12 +36,9 @@ UPSTOX_BASE = "https://api.upstox.com/v2"
 NIFTY_INDEX_KEY = "NSE_INDEX|Nifty 50"
 
 # --- DATABASE CONNECTION ---
-# It will try to load from Streamlit Secrets first. 
-# If that fails, it will fall back to this clean string.
 try:
     DB_URL = st.secrets["DB_URL"]
 except Exception:
-    # CORRECTED STRING BELOW: Removed brackets, removed extra text, added sslmode=require
     DB_URL = "postgresql://postgres.xfwqjnzrdlkfoyrjwypf:Q5L6d6zVfg1nZkj8@aws-1-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
 
 st.set_page_config(page_title="NQMDE", page_icon="🔬", layout="wide")
@@ -101,11 +97,10 @@ def init_db():
     except Exception as e:
         return False, str(e)
 
-# Run database setup and handle errors gracefully
 db_ok, db_err = init_db()
 if not db_ok:
     st.error(f"⚠️ **Database connection failed!** Please check your Streamlit Secrets.\n\nError details: `{db_err}`")
-    st.stop()  # Stop the app here so it doesn't crash later
+    st.stop()
 
 def db_write(sql, params=()):
     conn = get_db()
@@ -197,7 +192,6 @@ def fetch_futures_live():
         return None
     smartlist = body.get("data", {}).get("smartlist", [])
     for item in smartlist:
-        # Check the trading_symbol (e.g., "NIFTY26DECFUT") instead of instrument_key
         symbol = str(item.get("trading_symbol", "")).upper()
         if "NIFTY" in symbol and "BANK" not in symbol:
             return {
@@ -248,43 +242,6 @@ def fetch_change_oi_live(expiry, date):
     return ce_map, pe_map
 
 # ===========================================================================
-# DEMO GENERATORS (fallback)
-# ===========================================================================
-_DEMO = {"spot": 24500.0, "oi_fut": 2_500_000}
-
-def mock_spot():
-    _DEMO["spot"] *= (1 + random.uniform(-0.0008, 0.0008))
-    s = _DEMO["spot"]
-    return {"ltp": round(s, 2), "open": round(s - 30, 2),
-            "high": round(s + 40, 2), "low": round(s - 50, 2),
-            "close": round(s, 2)}
-
-def mock_futures(spot_ltp):
-    _DEMO["oi_fut"] += random.randint(-2000, 2000)
-    basis = random.uniform(-20, 20)
-    return {"ltp": round(spot_ltp + basis, 2),
-            "oi": float(_DEMO["oi_fut"]),
-            "oi_change": float(random.randint(-1500, 1500)),
-            "volume": float(random.randint(50_000, 300_000)),
-            "basis": round(basis, 2)}
-
-def mock_option_chain(spot_ltp, expiry="DEMO"):
-    atm = round(spot_ltp / 50) * 50
-    rows = []
-    for k in [atm + i * 50 for i in range(-10, 11)]:
-        for side in ("CE", "PE"):
-            dist = abs(k - atm)
-            rows.append({
-                "expiry": expiry, "strike": float(k), "option_type": side,
-                "ltp": round(max(1, 100 - dist + random.uniform(-10, 10)), 2),
-                "oi": float(random.randint(100_000, 900_000)),
-                "oi_change": float(random.randint(-80_000, 80_000)),
-                "volume": float(random.randint(5_000, 120_000)),
-                "iv": round(12 + dist * 0.05 + random.uniform(-1, 1), 2),
-            })
-    return rows
-
-# ===========================================================================
 # COLLECTOR
 # ===========================================================================
 def _write_snapshot(ts, spot, fut, chain, source):
@@ -312,21 +269,25 @@ def _write_snapshot(ts, spot, fut, chain, source):
 
 def collect_one_snapshot():
     ts = datetime.now(IST).isoformat()
-    source, err = "live", None
+    
     try:
+        # 1. Fetch Spot
         spot = fetch_spot_live()
+        
+        # 2. Fetch Futures
         fut = fetch_futures_live()
         if not fut:
-            raise RuntimeError("Could not find Nifty futures in smartlist")
+            raise RuntimeError("Could not find Nifty futures in smartlist. Market may be closed or feed delayed.")
         fut["basis"] = round(fut["ltp"] - spot["ltp"], 2)
         
+        # 3. Fetch Options
         expiry = get_nearest_expiry()
         if not expiry:
-            raise RuntimeError("Could not find nearest expiry")
+            raise RuntimeError("Could not find nearest expiry.")
             
         chain = fetch_option_chain_live(expiry)
         if not chain:
-            raise RuntimeError("Option chain empty")
+            raise RuntimeError("Option chain empty.")
             
         ce_map, pe_map = fetch_change_oi_live(expiry, datetime.now(IST).strftime('%Y-%m-%d'))
         for r in chain:
@@ -337,20 +298,18 @@ def collect_one_snapshot():
                 r["oi_change"] = pe_map.get(s, r["oi_change"])
                 
     except Exception as e:
-        err = str(e)
-        source = "demo"
-        spot = mock_spot()
-        fut = mock_futures(spot["ltp"])
-        chain = mock_option_chain(spot["ltp"])
+        # DO NOT WRITE ANY FAKE DATA. Log the error and return False.
+        err_msg = str(e)
+        db_write("INSERT INTO collection_errors (ts_ist,error) VALUES (%s,%s)", (ts, err_msg))
+        return False, ts, "live", err_msg
 
+    # If we reach here, ALL live fetches succeeded.
     try:
-        _write_snapshot(ts, spot, fut, chain, source)
-        if err:
-            db_write("INSERT INTO collection_errors (ts_ist,error) VALUES (%s,%s)", (ts, err))
+        _write_snapshot(ts, spot, fut, chain, "live")
         compute_msoie(ts)
-        return True, ts, source, err
+        return True, ts, "live", None
     except Exception as e:
-        return False, ts, source, f"write failed: {e}"
+        return False, ts, "live", f"Database write failed: {e}"
 
 # ===========================================================================
 # MSOIE
@@ -408,7 +367,7 @@ def page_live_market():
         if exp:
             st.success(f"Expiry discovered — `{exp}`")
         else:
-            st.error("Expiry discovery failed — snapshots will use demo fallback.")
+            st.error("Expiry discovery failed — check token / network.")
     with c2:
         st.subheader("Collection")
         auto = st.toggle("Auto-collect every 5s", value=False)
@@ -417,12 +376,10 @@ def page_live_market():
         if st.button("Collect 1 snapshot now", type="primary"):
             with st.spinner("Collecting…"):
                 ok, info, source, err = collect_one_snapshot()
-            if ok and source == "live":
+            if ok:
                 st.success(f"Live snapshot written at {info}")
-            elif ok and source == "demo":
-                st.warning(f"Demo snapshot written at {info}\n\nReason live failed: `{err}`")
             else:
-                st.error(f"Failed: {info}")
+                st.error(f"Failed to fetch live data. Nothing saved.\n\nReason: `{err}`")
 
     st.subheader("Latest spot snapshot")
     df = db_read_df("SELECT ts_ist,ltp,open,high,low,close,source "
@@ -637,7 +594,7 @@ def page_data_quality():
     st.subheader("Row counts")
     st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
-    st.subheader("Source mix (live vs demo) per table")
+    st.subheader("Source mix per table")
     for t in ("spot_snapshots", "futures_snapshots", "option_chain_snapshots"):
         try:
             mix = db_read_df(f"SELECT source, COUNT(*) AS n FROM {t} GROUP BY source")
@@ -663,13 +620,6 @@ def page_data_quality():
     st.subheader("Recent collection errors")
     errs = db_read_df("SELECT ts_ist,error FROM collection_errors ORDER BY id DESC LIMIT 50")
     st.dataframe(errs, use_container_width=True)
-
-    st.subheader("Volume estimates")
-    st.code(
-        "5s polling → 12/min → 720/hr → ~3,000/day (6.25h session)\n"
-        "Option chain per snapshot: ~40 strikes × 2 sides = 80 rows\n"
-        "→ ~250,000 option rows/day. Plan retention/archival before scaling.",
-        language="text")
 
 # ===========================================================================
 # SIDEBAR & MAIN
